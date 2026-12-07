@@ -1,0 +1,8 @@
+{
+  "name": "Piramit — Canlı Maç Merkezi ve Analiz",
+  "description": "Canlı futbol maçları, kırmızı kart uyarıları, detaylı maç istatistikleri, kadro dizilişleri, oyuncu istatistikleri ve Piramit kupon analizi.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
