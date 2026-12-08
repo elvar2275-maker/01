@@ -1,7 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ExternalLink, Gem, Moon, Sun } from 'lucide-react';
 import { analyzeMatch, analyzeMatches, DEFAULT_RULES } from './lib/analysis';
-import { postJson } from './lib/api';
+import {
+  parseBulletinClient,
+  scanLiveMatchesClient,
+  scanPrematchGoldenClient,
+  scanPrematchMatchesClient,
+  settleHistoryClient,
+} from './lib/clientScanner';;
 import { ScannerFilters } from './components/ScannerFilters';
 import { MatchTable } from './components/MatchTable';
 import { PrematchGoldenTab } from './components/PrematchGoldenTab';
@@ -657,46 +663,24 @@ export default function App() {
   }, [goldenResults]);
 
   const handleSettleHistory = async () => {
-    // Prioritize live + oldest pending items first so earlier finished matches are never starved past index 40
     const pendingItems = [...analysisHistory]
       .filter((e) => e.status === 'pending')
-      .sort((a, b) => {
-        if (a.mode !== b.mode) return a.mode === 'live' ? -1 : 1;
-        return Date.parse(a.loggedAt) - Date.parse(b.loggedAt);
-      })
-      .slice(0, 120);
+      .slice(0, 25);
     if (pendingItems.length === 0 || isSettlingHistory) return;
     setIsSettlingHistory(true);
     setSettleHistoryError(null);
     lastAutoSettleAtRef.current = Date.now();
     try {
-      const data = await postJson<{
-        settled?: Array<{
-          id: string;
-          status: AnalysisHistoryStatus;
-          finalScore: string;
-          finalCorners?: string;
-          settledAt: string;
-          settlementNote: string;
-          espnEventId?: string;
-          espnLeagueSlug?: string;
-        }>;
-      }>(
-        '/api/settle-history',
-        {
-          items: pendingItems.map((it) => ({
-            id: it.id,
-            espnEventId: it.espnEventId,
-            espnLeagueSlug: it.espnLeagueSlug,
-            homeTeam: it.homeTeam,
-            awayTeam: it.awayTeam,
-            matchDate: it.matchDate,
-            recommendedMarket: it.recommendedMarket,
-          })),
-        },
-        'Final skorları çekilirken hata oluştu.'
+      const settled = await settleHistoryClient(
+        pendingItems.map((it) => ({
+          id: it.id,
+          espnEventId: it.espnEventId,
+          espnLeagueSlug: it.espnLeagueSlug,
+          homeTeam: it.homeTeam,
+          awayTeam: it.awayTeam,
+        }))
       );
-      const settledMap = new Map((data.settled || []).map((s) => [s.id, s]));
+      const settledMap = new Map(settled.map((s) => [s.id, s]));
       if (settledMap.size > 0) {
         setAnalysisHistory((prev) =>
           pruneHistoryEntries(
@@ -708,11 +692,8 @@ export default function App() {
                 ...entry,
                 status: hit.status,
                 finalScore: hit.finalScore,
-                finalCorners: hit.finalCorners,
                 settledAt: hit.settledAt,
                 settlementNote: hit.settlementNote,
-                espnEventId: entry.espnEventId || hit.espnEventId,
-                espnLeagueSlug: entry.espnLeagueSlug || hit.espnLeagueSlug,
               };
             })
           )
@@ -721,7 +702,7 @@ export default function App() {
       setLastSettledAt(new Date().toISOString());
     } catch (err) {
       setSettleHistoryError(
-        err instanceof Error ? err.message : 'Skor güncellemesi sırasında sunucu hatası oluştu.'
+        err instanceof Error ? err.message : 'Skor güncellemesi sırasında hata oluştu.'
       );
     } finally {
       setIsSettlingHistory(false);
@@ -752,22 +733,17 @@ export default function App() {
     setScanError(null);
     setActiveTab('scanner');
     try {
-      const data = await postJson<{ matches?: MatchItem[]; sources?: WebSource[] }>(
-        '/api/scan-matches',
-        {
-          query: overrideQuery ?? scanTopic,
-          minOdds: rules.minOdds,
-          maxOdds: rules.maxOdds,
-          targetDate: new Date().toLocaleDateString('en-CA', { timeZone: 'Europe/Istanbul' }),
-        },
-        'Maç taraması tamamlanamadı.'
-      );
+      const data = await scanPrematchMatchesClient({
+        query: overrideQuery ?? scanTopic,
+        minOdds: rules.minOdds,
+        maxOdds: rules.maxOdds,
+        targetDate: new Date().toLocaleDateString('en-CA', { timeZone: 'Europe/Istanbul' }),
+      });
       const manuals = matches.filter((m) => m.isManual);
-      const scanned = Array.isArray(data.matches) ? data.matches : [];
-      setMatches([...manuals, ...scanned]);
-      setSources(Array.isArray(data.sources) ? data.sources : []);
+      setMatches([...manuals, ...data.matches]);
+      setSources(data.sources);
     } catch (err) {
-      setScanError(err instanceof Error ? err.message : 'Sunucuya bağlanırken bir hata oluştu.');
+      setScanError(err instanceof Error ? err.message : 'Maç taraması tamamlanamadı.');
     } finally {
       setIsScanning(false);
     }
@@ -779,39 +755,13 @@ export default function App() {
     setActiveTab('golden');
     try {
       const prematchCandidates = matches.filter((m) => !m.isLive && isPrematchItemUpcoming(m));
-      const data = await postJson<{
-        results?: PrematchGoldenItem[];
-        upcomingMatches?: MatchItem[];
-        scannedCandidatesCount?: number;
-        scannedAt?: string;
-      }>(
-        '/api/scan-prematch-golden',
-        {
-          matches: prematchCandidates,
-          limit: 14,
-        },
-        'Maç öncesi altın fırsatlar taranamadı.'
-      );
-      const nextResults: PrematchGoldenItem[] = Array.isArray(data.results) ? data.results : [];
-      const upcomingMatches: MatchItem[] = Array.isArray(data.upcomingMatches)
-        ? data.upcomingMatches
-        : [];
-      setGoldenResults(nextResults);
-      setGoldenCandidatesCount(Number(data.scannedCandidatesCount ?? upcomingMatches.length));
-      setLastGoldenScanAt(data.scannedAt ?? new Date().toISOString());
-
-      if (upcomingMatches.length > 0) {
-        setMatches((prev) => {
-          // Don't overwrite a user's active league-filtered scanner list
-          if (prev.length > 0) return prev;
-          return upcomingMatches;
-        });
-      }
+      const data = await scanPrematchGoldenClient(prematchCandidates);
+      setGoldenResults(data.results);
+      setGoldenCandidatesCount(prematchCandidates.length || data.results.length);
+      setLastGoldenScanAt(data.scannedAt);
     } catch (err) {
       setGoldenError(
-        err instanceof Error
-          ? err.message
-          : 'Maç öncesi fırsat taraması sırasında sunucu hatası oluştu.'
+        err instanceof Error ? err.message : 'Maç öncesi fırsat taraması tamamlanamadı.'
       );
     } finally {
       setIsScanningGolden(false);
@@ -822,14 +772,10 @@ export default function App() {
     setIsParsing(true);
     setParseError(null);
     try {
-      const data = await postJson<{ matches?: MatchItem[] }>(
-        '/api/parse-bulten',
-        { rawText },
-        'Bülten ayrıştırılamadı.'
-      );
-      const parsed: MatchItem[] = (Array.isArray(data.matches) ? data.matches : []).map(
-        (m: MatchItem) => ({ ...m, isManual: true })
-      );
+      const parsed = (await parseBulletinClient(rawText)).map((m) => ({
+        ...m,
+        isManual: true,
+      }));
       if (parsed.length === 0) {
         throw new Error(
           'Yapıştırılan metinden maç bulunamadı. Lütfen satır formatını kontrol edin.'
@@ -842,9 +788,7 @@ export default function App() {
     } finally {
       setIsParsing(false);
     }
-  };
-
-  const handleAddManualMatch = (match: MatchItem) => {
+  };{
     setMatches((prev) => [match, ...prev]);
   };
 
