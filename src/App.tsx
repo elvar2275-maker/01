@@ -802,8 +802,7 @@ export default function App() {
     setMatches((prev) => prev.filter((m) => m.id !== id));
     setSelectedIdsArr((prev) => prev.filter((sid) => sid !== id));
   };
-
-  const handleScanLive = async (overrideQuery?: string, background = false) => {
+const handleScanLive = async (overrideQuery?: string, background = false) => {
     if (background) {
       setIsRefreshingLiveBg(true);
     } else {
@@ -812,28 +811,15 @@ export default function App() {
     }
     setLiveError(null);
     try {
-      const data = await postJson<{
-        matches?: MatchItem[];
-        sources?: WebSource[];
-        scannedAt?: string;
-      }>(
-        '/api/scan-live',
-        {
-          query: overrideQuery ?? liveQuery,
-          minOdds: rules.minOdds,
-          maxOdds: rules.maxOdds,
-        },
-        'Canlı maç taraması tamamlanamadı.'
-      );
-      const scanned: MatchItem[] = Array.isArray(data.matches) ? data.matches : [];
-      setLiveMatches((prev) => [...prev.filter((m) => m.isManual), ...scanned]);
-      setLiveSources(Array.isArray(data.sources) ? data.sources : []);
-      setLastLiveScanAt(data.scannedAt ?? new Date().toISOString());
+      const data = await scanLiveMatchesClient(overrideQuery ?? liveQuery);
+      setLiveMatches((prev) => [...prev.filter((m) => m.isManual), ...data.matches]);
+      setLiveSources(data.sources);
+      setLastLiveScanAt(data.scannedAt);
       setLiveCountdownSec(60);
     } catch (err) {
       if (!background) {
         setLiveError(
-          err instanceof Error ? err.message : 'Canlı maç sunucusuna bağlanırken hata oluştu.'
+          err instanceof Error ? err.message : 'Canlı maç verilerine erişilirken hata oluştu.'
         );
       }
     } finally {
@@ -843,140 +829,22 @@ export default function App() {
   };
 
   useEffect(() => {
-    const shouldStream = autoRefreshLive && (activeTab === 'live' || liveMatches.length > 0);
-    if (!shouldStream || typeof window === 'undefined') {
-      setWsLiveConnected(false);
-      if (liveWsRef.current) {
-        try {
-          liveWsRef.current.close();
-        } catch {
-          // ignore close errors
-        }
-        liveWsRef.current = null;
-      }
-      return;
-    }
-
-    let cancelled = false;
-    let reconnectTimer: number | null = null;
-    const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${wsProto}//${window.location.host}/ws/live`;
-
-    const connect = () => {
-      if (cancelled) return;
-      try {
-        const ws = new WebSocket(wsUrl);
-        liveWsRef.current = ws;
-
-        ws.onopen = () => {
-          if (cancelled) {
-            ws.close();
-            return;
-          }
-          setWsLiveConnected(true);
-          setLiveCountdownSec(10);
-          ws.send(JSON.stringify({ type: 'subscribe:live', query: liveQuery }));
-        };
-
-        ws.onmessage = (ev) => {
-          if (cancelled) return;
-          try {
-            const msg = JSON.parse(ev.data) as {
-              type?: string;
-              matches?: MatchItem[];
-              sources?: WebSource[];
-              scannedAt?: string;
-            };
-            if (msg.type === 'live:matches' && Array.isArray(msg.matches)) {
-              const scanned = msg.matches;
-              setLiveMatches((prev) => [...prev.filter((m) => m.isManual), ...scanned]);
-              if (Array.isArray(msg.sources)) {
-                setLiveSources(msg.sources);
-              }
-              setLastLiveScanAt(msg.scannedAt ?? new Date().toISOString());
-              setLiveCountdownSec(10);
-            }
-          } catch {
-            // ignore malformed frame
-          }
-        };
-
-        ws.onerror = () => {
-          setWsLiveConnected(false);
-        };
-
-        ws.onclose = () => {
-          setWsLiveConnected(false);
-          if (liveWsRef.current === ws) {
-            liveWsRef.current = null;
-          }
-          if (!cancelled) {
-            reconnectTimer = window.setTimeout(connect, 4000);
-          }
-        };
-      } catch {
-        setWsLiveConnected(false);
-        if (!cancelled) {
-          reconnectTimer = window.setTimeout(connect, 5000);
-        }
-      }
-    };
-
-    connect();
-
-    return () => {
-      cancelled = true;
-      setWsLiveConnected(false);
-      if (reconnectTimer !== null) {
-        window.clearTimeout(reconnectTimer);
-      }
-      if (liveWsRef.current) {
-        try {
-          if (liveWsRef.current.readyState === WebSocket.OPEN) {
-            liveWsRef.current.send(JSON.stringify({ type: 'unsubscribe:live' }));
-          }
-          liveWsRef.current.close();
-        } catch {
-          // ignore close errors
-        }
-        liveWsRef.current = null;
-      }
-    };
-  }, [autoRefreshLive, activeTab, liveMatches.length > 0]);
-
-  useEffect(() => {
-    const ws = liveWsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'subscribe:live', query: liveQuery }));
-    }
-  }, [liveQuery]);
+    setWsLiveConnected(false);
+  }, [autoRefreshLive, activeTab, liveMatches.length]);
 
   useEffect(() => {
     if (!autoRefreshLive || (activeTab !== 'live' && liveMatches.length === 0)) return;
     const timer = window.setInterval(() => {
       setLiveCountdownSec((sec) => {
         if (sec <= 1) {
-          if (!wsLiveConnected) {
-            void handleScanLive(liveQuery, true);
-            return 60;
-          }
-          return 10;
+          void handleScanLive(liveQuery, true);
+          return 60;
         }
         return sec - 1;
       });
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [
-    autoRefreshLive,
-    activeTab,
-    liveMatches.length,
-    liveQuery,
-    rules.minOdds,
-    rules.maxOdds,
-    wsLiveConnected,
-  ]);
-
-  const handleAddManualLiveMatch = (match: MatchItem) => {
+  }, [autoRefreshLive, activeTab, liveMatches.length, liveQuery]);{
     setLiveMatches((prev) => [match, ...prev]);
   };
 
