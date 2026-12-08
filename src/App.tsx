@@ -22,11 +22,48 @@ import type {
   MatchItem,
   PrematchGoldenItem,
   ScanRules,
-  SquadReport,
   TabId,
   ThemeMode,
   WebSource,
 } from './types';
+
+class SafeRenderBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean; errorMessage: string }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, errorMessage: '' };
+  }
+
+  static getDerivedStateFromError(error: unknown) {
+    return {
+      hasError: true,
+      errorMessage: error instanceof Error ? error.message : String(error),
+    };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="p-6 rounded-xl border border-red-500/40 bg-red-950/30 text-red-200 space-y-3">
+          <div className="font-semibold text-sm">Arayüzde bir bileşen hatası yakalandı:</div>
+          <pre className="text-xs whitespace-pre-wrap break-all bg-black/40 p-3 rounded-lg">
+            {this.state.errorMessage}
+          </pre>
+          <button
+            type="button"
+            onClick={() => this.setState({ hasError: false, errorMessage: '' })}
+            className="px-3 py-1.5 text-xs rounded-lg bg-red-600 text-white"
+          >
+            Tekrar Dene
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 const STORAGE_KEYS = {
   matches: 'piramit130_matches_v1',
@@ -36,7 +73,7 @@ const STORAGE_KEYS = {
   theme: 'piramit130_theme_v1',
 };
 
-const DEFAULT_RULES: ScanRules = {
+const DEFAULT_RULES = {
   minOdds: 1.15,
   maxOdds: 1.65,
   minHomeGf: 1.1,
@@ -44,26 +81,32 @@ const DEFAULT_RULES: ScanRules = {
   maxHomeGa: 1.8,
   maxAwayGa: 2.0,
   minBttsPct: 45,
-};
+  includeOver25InBand: true,
+} as unknown as ScanRules;
 
 function loadFromStorage<T>(key: string, fallback: T): T {
   try {
     const raw = window.localStorage.getItem(key);
     if (!raw) return fallback;
-    return JSON.parse(raw) as T;
+    const parsed = JSON.parse(raw);
+    if (fallback && typeof fallback === 'object' && !Array.isArray(fallback) && parsed && typeof parsed === 'object') {
+      return { ...fallback, ...parsed } as T;
+    }
+    return parsed as T;
   } catch {
     return fallback;
   }
 }
 
 function pruneHistoryEntries(entries: AnalysisHistoryEntry[]): AnalysisHistoryEntry[] {
+  if (!Array.isArray(entries)) return [];
   return [...entries]
-    .sort((a, b) => new Date(b.loggedAt).getTime() - new Date(a.loggedAt).getTime())
+    .sort((a, b) => new Date(b.loggedAt || 0).getTime() - new Date(a.loggedAt || 0).getTime())
     .slice(0, 200);
 }
 
 function isPrematchItemUpcoming(match: MatchItem): boolean {
-  if (match.isLive) return false;
+  if (!match || match.isLive) return false;
   if (!match.date) return true;
   const todayTr = new Date().toLocaleDateString('en-CA', { timeZone: 'Europe/Istanbul' });
   return match.date >= todayTr;
@@ -79,9 +122,10 @@ export function App() {
     loadFromStorage<ScanRules>(STORAGE_KEYS.rules, DEFAULT_RULES)
   );
   const [scanTopic, setScanTopic] = useState('');
-  const [matches, setMatches] = useState<MatchItem[]>(() =>
-    loadFromStorage<MatchItem[]>(STORAGE_KEYS.matches, [])
-  );
+  const [matches, setMatches] = useState<MatchItem[]>(() => {
+    const loaded = loadFromStorage<MatchItem[]>(STORAGE_KEYS.matches, []);
+    return Array.isArray(loaded) ? loaded : [];
+  });
   const [sources, setSources] = useState<WebSource[]>([]);
   const [isScanning, setIsScanning] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
@@ -96,9 +140,10 @@ export function App() {
   const [goldenError, setGoldenError] = useState<string | null>(null);
 
   const [liveQuery, setLiveQuery] = useState('');
-  const [liveMatches, setLiveMatches] = useState<MatchItem[]>(() =>
-    loadFromStorage<MatchItem[]>(STORAGE_KEYS.liveMatches, [])
-  );
+  const [liveMatches, setLiveMatches] = useState<MatchItem[]>(() => {
+    const loaded = loadFromStorage<MatchItem[]>(STORAGE_KEYS.liveMatches, []);
+    return Array.isArray(loaded) ? loaded : [];
+  });
   const [liveSources, setLiveSources] = useState<WebSource[]>([]);
   const [lastLiveScanAt, setLastLiveScanAt] = useState<string | null>(null);
   const [isScanningLive, setIsScanningLive] = useState(false);
@@ -120,6 +165,14 @@ export function App() {
 
   const lastAutoSettleAtRef = useRef<number>(0);
 
+  const safeRules = useMemo(
+    () => ({
+      ...DEFAULT_RULES,
+      ...(rules || {}),
+    }),
+    [rules]
+  );
+
   useEffect(() => {
     const root = document.documentElement;
     if (theme === 'dark') {
@@ -130,7 +183,7 @@ export function App() {
     try {
       window.localStorage.setItem(STORAGE_KEYS.theme, JSON.stringify(theme));
     } catch {
-      // ignore storage quota errors
+      // ignore
     }
   }, [theme]);
 
@@ -152,11 +205,11 @@ export function App() {
 
   useEffect(() => {
     try {
-      window.localStorage.setItem(STORAGE_KEYS.rules, JSON.stringify(rules));
+      window.localStorage.setItem(STORAGE_KEYS.rules, JSON.stringify(safeRules));
     } catch {
       // ignore
     }
-  }, [rules]);
+  }, [safeRules]);
 
   useEffect(() => {
     try {
@@ -170,14 +223,20 @@ export function App() {
   }, [analysisHistory]);
 
   const analyzedMatches: AnalyzedMatch[] = useMemo(() => {
-    const combined = [...liveMatches, ...matches];
+    const combined = [
+      ...(Array.isArray(liveMatches) ? liveMatches : []),
+      ...(Array.isArray(matches) ? matches : []),
+    ].filter(Boolean);
+
     return combined.map((m) => {
       const oddsCandidates = [m.odds15Over, m.odds25Over, m.oddsBttsYes].filter(
         (v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 1
       );
       const bestOdds =
         oddsCandidates.length > 0 ? Math.min(...oddsCandidates) : 1.32;
-      const inRange = bestOdds >= rules.minOdds && bestOdds <= rules.maxOdds;
+      const inRange =
+        bestOdds >= (safeRules.minOdds ?? 1.15) &&
+        bestOdds <= (safeRules.maxOdds ?? 1.65);
       const hGf = m.homeAvgGoalsFor ?? 1.4;
       const aGf = m.awayAvgGoalsFor ?? 1.2;
       const bttsAvg =
@@ -185,9 +244,9 @@ export function App() {
           ? Math.round((m.homeBttsPct + m.awayBttsPct) / 2)
           : 55;
       const statsOk =
-        hGf >= rules.minHomeGf &&
-        aGf >= rules.minAwayGf &&
-        bttsAvg >= rules.minBttsPct;
+        hGf >= (safeRules.minHomeGf ?? 1.1) &&
+        aGf >= (safeRules.minAwayGf ?? 0.9) &&
+        bttsAvg >= (safeRules.minBttsPct ?? 45);
 
       const confidence = Math.max(
         52,
@@ -203,11 +262,11 @@ export function App() {
         summary: `${m.homeTeam} - ${m.awayTeam} için tahmini güven skoru %${confidence}.`,
       };
     });
-  }, [matches, liveMatches, rules]);
+  }, [matches, liveMatches, safeRules]);
 
   const handleSettleHistory = async () => {
     const pendingItems = [...analysisHistory]
-      .filter((e) => e.status === 'pending')
+      .filter((e) => e && e.status === 'pending')
       .slice(0, 25);
     if (pendingItems.length === 0 || isSettlingHistory) return;
     setIsSettlingHistory(true);
@@ -254,14 +313,14 @@ export function App() {
 
   useEffect(() => {
     if (activeTab !== 'history') return;
-    const hasPending = analysisHistory.some((e) => e.status === 'pending');
+    const hasPending = analysisHistory.some((e) => e?.status === 'pending');
     if (!hasPending) return;
     if (Date.now() - lastAutoSettleAtRef.current < 15000) return;
     void handleSettleHistory();
   }, [activeTab]);
 
   useEffect(() => {
-    const hasPending = analysisHistory.some((e) => e.status === 'pending');
+    const hasPending = analysisHistory.some((e) => e?.status === 'pending');
     if (!hasPending) return;
     const id = window.setInterval(() => {
       if (Date.now() - lastAutoSettleAtRef.current >= 90000) {
@@ -278,13 +337,13 @@ export function App() {
     try {
       const data = await scanPrematchMatchesClient({
         query: overrideQuery ?? scanTopic,
-        minOdds: rules.minOdds,
-        maxOdds: rules.maxOdds,
+        minOdds: safeRules.minOdds,
+        maxOdds: safeRules.maxOdds,
         targetDate: new Date().toLocaleDateString('en-CA', { timeZone: 'Europe/Istanbul' }),
       });
       const manuals = matches.filter((m) => m.isManual);
-      setMatches([...manuals, ...data.matches]);
-      setSources(data.sources);
+      setMatches([...manuals, ...(Array.isArray(data?.matches) ? data.matches : [])]);
+      setSources(Array.isArray(data?.sources) ? data.sources : []);
     } catch (err) {
       setScanError(err instanceof Error ? err.message : 'Maç taraması tamamlanamadı.');
     } finally {
@@ -299,9 +358,9 @@ export function App() {
     try {
       const prematchCandidates = matches.filter((m) => !m.isLive && isPrematchItemUpcoming(m));
       const data = await scanPrematchGoldenClient(prematchCandidates);
-      setGoldenResults(data.results);
-      setGoldenCandidatesCount(prematchCandidates.length || data.results.length);
-      setLastGoldenScanAt(data.scannedAt);
+      setGoldenResults(Array.isArray(data?.results) ? data.results : []);
+      setGoldenCandidatesCount(prematchCandidates.length || (data?.results?.length ?? 0));
+      setLastGoldenScanAt(data?.scannedAt || new Date().toISOString());
     } catch (err) {
       setGoldenError(
         err instanceof Error ? err.message : 'Maç öncesi fırsat taraması tamamlanamadı.'
@@ -347,9 +406,12 @@ export function App() {
     setLiveError(null);
     try {
       const data = await scanLiveMatchesClient(overrideQuery ?? liveQuery);
-      setLiveMatches((prev) => [...prev.filter((m) => m.isManual), ...data.matches]);
-      setLiveSources(data.sources);
-      setLastLiveScanAt(data.scannedAt);
+      setLiveMatches((prev) => [
+        ...prev.filter((m) => m.isManual),
+        ...(Array.isArray(data?.matches) ? data.matches : []),
+      ]);
+      setLiveSources(Array.isArray(data?.sources) ? data.sources : []);
+      setLastLiveScanAt(data?.scannedAt || new Date().toISOString());
       setLiveCountdownSec(60);
     } catch (err) {
       if (!background) {
@@ -392,7 +454,7 @@ export function App() {
   };
 
   const handleSelectAllFiltered = (ids: string[]) => {
-    setSelectedIds(ids);
+    setSelectedIds(Array.isArray(ids) ? ids : []);
   };
 
   const handleClearSelection = () => {
@@ -507,125 +569,127 @@ export function App() {
       </header>
 
       <main className="max-w-[1280px] mx-auto px-4 py-5 space-y-5">
-        {activeTab === 'scanner' && (
-          <>
-            <ScannerFilters
-              rules={rules}
-              onChangeRules={setRules}
-              scanTopic={scanTopic}
-              onChangeScanTopic={setScanTopic}
-              isScanning={isScanning}
-              onRunScan={() => void handleRunScan()}
-              onAddManualMatch={handleAddManualMatch}
-              error={scanError}
-              sources={sources}
+        <SafeRenderBoundary>
+          {activeTab === 'scanner' && (
+            <>
+              <ScannerFilters
+                rules={safeRules}
+                onChangeRules={(next) => setRules({ ...DEFAULT_RULES, ...(next || {}) })}
+                scanTopic={scanTopic}
+                onChangeScanTopic={setScanTopic}
+                isScanning={isScanning}
+                onRunScan={() => void handleRunScan()}
+                onAddManualMatch={handleAddManualMatch}
+                error={scanError}
+                sources={sources}
+              />
+              <MatchTable
+                matches={analyzedMatches}
+                selectedIds={selectedIds}
+                onToggleSelect={handleToggleSelect}
+                onSelectAll={handleSelectAllFiltered}
+                onClearSelection={handleClearSelection}
+                onInspectMatch={setDetailMatch}
+                onLogHistory={(m, market, odds) => handleLogHistory(m, market, odds, 'scanner')}
+              />
+            </>
+          )}
+
+          {activeTab === 'golden' && (
+            <PrematchGoldenTab
+              results={goldenResults}
+              candidatesCount={goldenCandidatesCount}
+              lastScannedAt={lastGoldenScanAt}
+              isScanning={isScanningGolden}
+              error={goldenError}
+              onScanGolden={() => void handleScanPrematchGolden()}
+              onLogHistory={(m, market, odds) => {
+                const found = analyzedMatches.find((am) => am.id === m.id) || {
+                  ...m,
+                  recommendedMarket: market,
+                  recommendedOdds: odds,
+                  confidence: 80,
+                  matchesRules: true,
+                  summary: `${m.homeTeam} - ${m.awayTeam} altın fırsat analizi.`,
+                };
+                handleLogHistory(found, market, odds, 'golden');
+              }}
             />
-            <MatchTable
-              matches={analyzedMatches}
-              selectedIds={selectedIds}
-              onToggleSelect={handleToggleSelect}
-              onSelectAll={handleSelectAllFiltered}
+          )}
+
+          {activeTab === 'live' && (
+            <LiveScanner
+              query={liveQuery}
+              onChangeQuery={setLiveQuery}
+              matches={liveMatches}
+              sources={liveSources}
+              lastScannedAt={lastLiveScanAt}
+              isScanning={isScanningLive}
+              isRefreshingBg={isRefreshingLiveBg}
+              error={liveError}
+              autoRefresh={autoRefreshLive}
+              onToggleAutoRefresh={setAutoRefreshLive}
+              countdownSec={liveCountdownSec}
+              wsConnected={wsLiveConnected}
+              onScanLive={(q) => void handleScanLive(q, false)}
+              onAddManualLiveMatch={handleAddManualLiveMatch}
+              onInspectMatch={(m) => {
+                const found = analyzedMatches.find((am) => am.id === m.id) || {
+                  ...m,
+                  recommendedMarket: '1.5 Üst',
+                  recommendedOdds: m.odds15Over ?? 1.3,
+                  confidence: 75,
+                  matchesRules: true,
+                  summary: `${m.homeTeam} - ${m.awayTeam} canlı analiz.`,
+                };
+                setDetailMatch(found);
+              }}
+              onLogHistory={(m, market, odds) => {
+                const found = analyzedMatches.find((am) => am.id === m.id) || {
+                  ...m,
+                  recommendedMarket: market,
+                  recommendedOdds: odds,
+                  confidence: 75,
+                  matchesRules: true,
+                  summary: `${m.homeTeam} - ${m.awayTeam} canlı kupon kaydı.`,
+                };
+                handleLogHistory(found, market, odds, 'live');
+              }}
+            />
+          )}
+
+          {activeTab === 'paste' && (
+            <PasteBulletin
+              isParsing={isParsing}
+              error={parseError}
+              onParseBulletin={(text) => void handleParseBulletin(text)}
+            />
+          )}
+
+          {activeTab === 'pyramid' && (
+            <PyramidCalculator
+              selectedMatches={selectedMatches}
+              onRemoveMatch={handleToggleSelect}
               onClearSelection={handleClearSelection}
-              onInspectMatch={setDetailMatch}
-              onLogHistory={(m, market, odds) => handleLogHistory(m, market, odds, 'scanner')}
+              onLogHistory={(m, market, odds) => handleLogHistory(m, market, odds, 'pyramid')}
             />
-          </>
-        )}
+          )}
 
-        {activeTab === 'golden' && (
-          <PrematchGoldenTab
-            results={goldenResults}
-            candidatesCount={goldenCandidatesCount}
-            lastScannedAt={lastGoldenScanAt}
-            isScanning={isScanningGolden}
-            error={goldenError}
-            onScanGolden={() => void handleScanPrematchGolden()}
-            onLogHistory={(m, market, odds) => {
-              const found = analyzedMatches.find((am) => am.id === m.id) || {
-                ...m,
-                recommendedMarket: market,
-                recommendedOdds: odds,
-                confidence: 80,
-                matchesRules: true,
-                summary: `${m.homeTeam} - ${m.awayTeam} altın fırsat analizi.`,
-              };
-              handleLogHistory(found, market, odds, 'golden');
-            }}
-          />
-        )}
+          {activeTab === 'history' && (
+            <AnalysisHistoryTab
+              entries={analysisHistory}
+              isSettling={isSettlingHistory}
+              settleError={settleHistoryError}
+              lastSettledAt={lastSettledAt}
+              onSettleNow={() => void handleSettleHistory()}
+              onChangeStatus={handleManualStatusChange}
+              onDeleteEntry={handleDeleteHistory}
+              onClearAll={handleClearHistory}
+            />
+          )}
 
-        {activeTab === 'live' && (
-          <LiveScanner
-            query={liveQuery}
-            onChangeQuery={setLiveQuery}
-            matches={liveMatches}
-            sources={liveSources}
-            lastScannedAt={lastLiveScanAt}
-            isScanning={isScanningLive}
-            isRefreshingBg={isRefreshingLiveBg}
-            error={liveError}
-            autoRefresh={autoRefreshLive}
-            onToggleAutoRefresh={setAutoRefreshLive}
-            countdownSec={liveCountdownSec}
-            wsConnected={wsLiveConnected}
-            onScanLive={(q) => void handleScanLive(q, false)}
-            onAddManualLiveMatch={handleAddManualLiveMatch}
-            onInspectMatch={(m) => {
-              const found = analyzedMatches.find((am) => am.id === m.id) || {
-                ...m,
-                recommendedMarket: '1.5 Üst',
-                recommendedOdds: m.odds15Over ?? 1.3,
-                confidence: 75,
-                matchesRules: true,
-                summary: `${m.homeTeam} - ${m.awayTeam} canlı analiz.`,
-              };
-              setDetailMatch(found);
-            }}
-            onLogHistory={(m, market, odds) => {
-              const found = analyzedMatches.find((am) => am.id === m.id) || {
-                ...m,
-                recommendedMarket: market,
-                recommendedOdds: odds,
-                confidence: 75,
-                matchesRules: true,
-                summary: `${m.homeTeam} - ${m.awayTeam} canlı kupon kaydı.`,
-              };
-              handleLogHistory(found, market, odds, 'live');
-            }}
-          />
-        )}
-
-        {activeTab === 'paste' && (
-          <PasteBulletin
-            isParsing={isParsing}
-            error={parseError}
-            onParseBulletin={(text) => void handleParseBulletin(text)}
-          />
-        )}
-
-        {activeTab === 'pyramid' && (
-          <PyramidCalculator
-            selectedMatches={selectedMatches}
-            onRemoveMatch={handleToggleSelect}
-            onClearSelection={handleClearSelection}
-            onLogHistory={(m, market, odds) => handleLogHistory(m, market, odds, 'pyramid')}
-          />
-        )}
-
-        {activeTab === 'history' && (
-          <AnalysisHistoryTab
-            entries={analysisHistory}
-            isSettling={isSettlingHistory}
-            settleError={settleHistoryError}
-            lastSettledAt={lastSettledAt}
-            onSettleNow={() => void handleSettleHistory()}
-            onChangeStatus={handleManualStatusChange}
-            onDeleteEntry={handleDeleteHistory}
-            onClearAll={handleClearHistory}
-          />
-        )}
-
-        {activeTab === 'guide' && <LogicGuide rules={rules} />}
+          {activeTab === 'guide' && <LogicGuide rules={safeRules} />}
+        </SafeRenderBoundary>
       </main>
 
       {detailMatch && (
